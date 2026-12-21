@@ -4,6 +4,8 @@ Helpers for lattice plugin.
 Generate a lattice from CIF-like data.
 """
 
+import ast
+import operator
 from collections import defaultdict
 from logging import getLogger
 
@@ -14,9 +16,7 @@ import pairlist as pl
 
 
 def fullatoms(atomd, sops):
-    global x, y, z
     logger = getLogger()
-    # the variables to be evaluated by eval() must be global (?)
     atoms = []
     for sop in sops:
         for name, pos in atomd.items():
@@ -61,6 +61,42 @@ def atomdic(atoms):
 from typing import Iterable
 
 
+_SYMOP_BINOPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+}
+_SYMOP_UNARYOPS = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+
+
+def _eval_symop_node(node, env):
+    if isinstance(node, ast.Expression):
+        return _eval_symop_node(node.body, env)
+    if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+        return node.value
+    if isinstance(node, ast.Name) and node.id in env:
+        return env[node.id]
+    if isinstance(node, ast.BinOp) and type(node.op) in _SYMOP_BINOPS:
+        return _SYMOP_BINOPS[type(node.op)](
+            _eval_symop_node(node.left, env), _eval_symop_node(node.right, env)
+        )
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _SYMOP_UNARYOPS:
+        return _SYMOP_UNARYOPS[type(node.op)](_eval_symop_node(node.operand, env))
+    raise ValueError("Unsupported syntax in symmetry operation")
+
+
+def _eval_symop_expr(expr: str, x: float, y: float, z: float) -> float:
+    try:
+        tree = ast.parse(expr.strip(), mode="eval")
+        return _eval_symop_node(tree, {"x": x, "y": y, "z": z})
+    except (SyntaxError, ValueError) as exc:
+        raise ValueError(f"invalid symmetry operation: {expr!r}") from exc
+
+
 def symmetry_operators(symops: str, offsets: Iterable = [("+0", "+0", "+0")]):
     """Generator of the symmetry operations
 
@@ -73,10 +109,6 @@ def symmetry_operators(symops: str, offsets: Iterable = [("+0", "+0", "+0")]):
         return x
         return x - np.floor(x + 0.5)
 
-    def eval_(v, x, y, z):
-        # print(v)
-        return eval(v)
-
     symops = symops.translate(str.maketrans("XYZ", "xyz"))
     # symfuncs = []
     for symop in symops.split("\n"):
@@ -86,10 +118,10 @@ def symmetry_operators(symops: str, offsets: Iterable = [("+0", "+0", "+0")]):
             if len(cols) <= 1:
                 continue
         for offset in offsets:
-            ops = []
-            for col, offs in zip(cols, offset):
-                ops.append(col + offs)
-            yield lambda x, y, z: _wrap(np.array([eval_(op, x, y, z) for op in ops]))
+            ops = [col + offs for col, offs in zip(cols, offset)]
+            yield lambda x, y, z, ops=ops: _wrap(
+                np.array([_eval_symop_expr(op, x, y, z) for op in ops])
+            )
 
 
 
